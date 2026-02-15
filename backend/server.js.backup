@@ -1,0 +1,521 @@
+// server.js - MySQL Production Backend with IP-Based Access Control
+require('dotenv').config();
+const express = require('express');
+const multer = require('multer');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+
+// Database imports
+const sequelize = require('./config/database');
+const File = require('./models/File');
+
+// Network utilities
+const { getUserType, isInternalIP } = require('./utils/networkUtils');
+
+// Initialize Express app
+const app = express();
+const PORT = process.env.PORT || 3002;
+const UPLOAD_DIR = process.env.UPLOAD_DIR || './uploads';
+const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE) || 10 * 1024 * 1024;
+
+// Trust proxy for accurate IP detection (if behind nginx)
+app.set('trust proxy', true);
+
+// Security middleware
+app.use(helmet());
+app.use(cors({
+  origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  credentials: true
+}));
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  message: JSON.stringify({ success: false, error: 'Too many requests' })
+});
+app.use('/api/', limiter);
+
+// Middleware
+app.use(express.json());
+app.use('/uploads', express.static(UPLOAD_DIR));
+
+// Create uploads directory
+if (!fs.existsSync(UPLOAD_DIR)) {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+// Configure multer
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, UPLOAD_DIR);
+  },
+  filename: (req, file, cb) => {
+    const uniqueName = Date.now() + '-' + Math.random().toString(36).substring(2) + path.extname(file.originalname);
+    cb(null, uniqueName);
+  }
+});
+
+const upload = multer({
+  storage: storage,
+  limits: { fileSize: MAX_FILE_SIZE },
+  fileFilter: (req, file, cb) => {
+    const allowedExtensions = /jpeg|jpg|png|gif|pdf|txt|csv|doc|docx|xlsx|xls|zip|rar|ppt|pptx|json|xml|sql|log/;
+    const extension = path.extname(file.originalname).toLowerCase().slice(1);
+    const extname = allowedExtensions.test(extension);
+    
+    const isCSV = extension === 'csv' || file.mimetype.includes('csv');
+    const isText = extension === 'txt' || file.mimetype.includes('text/plain');
+    
+    if (extname || isCSV || isText) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Invalid file type. Allowed: ${allowedExtensions}`));
+    }
+  }
+});
+
+// Database connection test on startup
+async function testDatabaseConnection() {
+  try {
+    await sequelize.authenticate();
+    console.log('✅ Database connection established');
+    return true;
+  } catch (error) {
+    console.error('❌ Database connection failed:', error.message);
+    return false;
+  }
+}
+
+// ===== MIDDLEWARE =====
+
+// Log all requests with IP and user type
+app.use((req, res, next) => {
+  const userType = getUserType(req);
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url} - IP: ${req.ip} - Type: ${userType}`);
+  next();
+});
+
+// ===== ROUTES =====
+
+// NEW: Check user access level (for frontend)
+app.get('/api/check-access', (req, res) => {
+  try {
+    const userType = getUserType(req);
+    const isInternal = userType === 'internal';
+    
+    res.json({
+      success: true,
+      canUpload: isInternal,
+      isInternal: isInternal,
+      userType: userType,
+      clientIP: req.ip,
+      message: isInternal 
+        ? 'Internal access: Full upload and download permissions'
+        : 'External access: Download-only permissions'
+    });
+  } catch (error) {
+    console.error('Access check error:', error);
+    res.status(500).json({
+      success: false,
+      canUpload: false,
+      isInternal: false,
+      error: 'Failed to check access level',
+      message: error.message
+    });
+  }
+});
+
+// User type detection endpoint
+app.get('/api/user-type', (req, res) => {
+  try {
+    const userType = getUserType(req);
+    res.json({
+      success: true,
+      userType: userType,
+      ip: req.ip,
+      accessLevel: userType === 'internal' ? 'full' : 'download-only',
+      message: userType === 'internal' 
+        ? 'Internal access detected. You can upload and download files.'
+        : 'External access detected. You can only download files.'
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: 'Failed to detect user type',
+      message: error.message
+    });
+  }
+});
+
+// Health check with DB status
+app.get('/health', async (req, res) => {
+  try {
+    const dbConnected = await testDatabaseConnection();
+    const fileCount = await File.count();
+    const userType = getUserType(req);
+    
+    res.json({
+      status: dbConnected ? 'healthy' : 'unhealthy',
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+      userType: userType,
+      database: {
+        connected: dbConnected,
+        files: fileCount,
+        dialect: 'mysql'
+      },
+      storage: {
+        path: path.resolve(UPLOAD_DIR),
+        exists: fs.existsSync(UPLOAD_DIR)
+      }
+    });
+  } catch (error) {
+    res.status(503).json({
+      status: 'unhealthy',
+      error: error.message
+    });
+  }
+});
+
+// Root endpoint
+app.get('/', (req, res) => {
+  const userType = getUserType(req);
+  res.json({
+    message: 'Support Portal API is running!',
+    version: '2.0.0',
+    environment: process.env.NODE_ENV || 'development',
+    database: 'MySQL',
+    userType: userType,
+    accessLevel: userType === 'internal' ? 'full' : 'download-only',
+    endpoints: {
+      checkAccess: 'GET /api/check-access (NEW)',
+      userType: 'GET /api/user-type',
+      health: 'GET /health',
+      upload: 'POST /api/upload (internal only)',
+      getFiles: 'GET /api/files',
+      download: 'GET /api/download/:id',
+      delete: 'DELETE /api/files/:id (internal only)',
+      search: 'GET /api/search'
+    }
+  });
+});
+
+// Upload file - INTERNAL ONLY
+app.post('/api/upload', (req, res, next) => {
+  const userType = getUserType(req);
+  if (userType !== 'internal') {
+    return res.status(403).json({
+      success: false,
+      error: 'Upload access restricted',
+      message: 'Only internal team members can upload files. Your IP: ' + req.ip,
+      userType: userType
+    });
+  }
+  next();
+}, upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'No file uploaded' 
+      });
+    }
+
+    const fileRecord = await File.create({
+      filename: req.file.filename,
+      original_name: req.file.originalname,
+      file_path: req.file.path,
+      file_size: req.file.size,
+      mime_type: req.file.mimetype,
+      extension: path.extname(req.file.originalname).toLowerCase(),
+      uploaded_by: req.body.uploadedBy || 'Internal User'
+    });
+
+    console.log(`✅ Internal user uploaded to MySQL: ${req.file.originalname}`);
+    
+    res.status(201).json({
+      success: true,
+      message: 'File uploaded successfully',
+      file: {
+        id: fileRecord.id,
+        filename: fileRecord.filename,
+        originalName: fileRecord.original_name,
+        size: fileRecord.file_size,
+        uploadedBy: fileRecord.uploaded_by,
+        uploadedAt: fileRecord.uploaded_at,
+        type: fileRecord.mime_type,
+        path: fileRecord.file_path,
+        extension: fileRecord.extension,
+        downloadCount: fileRecord.download_count
+      }
+    });
+
+  } catch (error) {
+    console.error('Upload error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Upload failed',
+      message: error.message 
+    });
+  }
+});
+
+// Get all files with pagination - PUBLIC (but filtered for external)
+app.get('/api/files', async (req, res) => {
+  try {
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const offset = (page - 1) * limit;
+    const userType = getUserType(req);
+
+    const { count, rows } = await File.findAndCountAll({
+      where: { is_active: true },
+      order: [['uploaded_at', 'DESC']],
+      limit,
+      offset
+    });
+    
+    res.json({
+      success: true,
+      userType: userType,
+      files: rows.map(file => ({
+        id: file.id,
+        filename: file.filename,
+        originalName: file.original_name,
+        size: file.file_size,
+        uploadedBy: file.uploaded_by,
+        uploadedAt: file.uploaded_at,
+        type: file.mime_type,
+        path: file.file_path,
+        extension: file.extension,
+        downloadCount: file.download_count
+      })),
+      pagination: {
+        current: page,
+        total: Math.ceil(count / limit),
+        hasNext: (offset + limit) < count,
+        hasPrev: offset > 0,
+        totalFiles: count
+      }
+    });
+  } catch (error) {
+    console.error('Get files error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Failed to fetch files' 
+    });
+  }
+});
+
+// Download file - PUBLIC
+app.get('/api/download/:id', async (req, res) => {
+  try {
+    const file = await File.findOne({
+      where: { id: req.params.id, is_active: true }
+    });
+
+    if (!file) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'File not found' 
+      });
+    }
+
+    if (!fs.existsSync(file.file_path)) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'File not found on disk' 
+      });
+    }
+
+    // Increment download count
+    await file.update({
+      download_count: file.download_count + 1
+    });
+
+    res.download(file.file_path, file.original_name);
+
+  } catch (error) {
+    console.error('Download error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Download failed' 
+    });
+  }
+});
+
+// Delete file - INTERNAL ONLY
+app.delete('/api/files/:id', (req, res, next) => {
+  const userType = getUserType(req);
+  if (userType !== 'internal') {
+    return res.status(403).json({
+      success: false,
+      error: 'Delete access restricted',
+      message: 'Only internal team members can delete files',
+      userType: userType
+    });
+  }
+  next();
+}, async (req, res) => {
+  try {
+    const file = await File.findOne({
+      where: { id: req.params.id, is_active: true }
+    });
+
+    if (!file) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'File not found' 
+      });
+    }
+
+    // Soft delete (set inactive instead of removing)
+    await file.update({
+      is_active: false
+    });
+
+    res.json({
+      success: true,
+      message: 'File deleted successfully',
+      file: {
+        id: file.id,
+        originalName: file.original_name
+      }
+    });
+
+  } catch (error) {
+    console.error('Delete error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Delete failed' 
+    });
+  }
+});
+
+// Search files - PUBLIC
+app.get('/api/search', async (req, res) => {
+  try {
+    const query = req.query.q?.toLowerCase() || '';
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const offset = (page - 1) * limit;
+    const userType = getUserType(req);
+
+    const { count, rows } = await File.findAndCountAll({
+      where: {
+        is_active: true,
+        [sequelize.Op.or]: [
+          sequelize.where(
+            sequelize.fn('LOWER', sequelize.col('original_name')),
+            'LIKE',
+            `%${query}%`
+          ),
+          sequelize.where(
+            sequelize.fn('LOWER', sequelize.col('uploaded_by')),
+            'LIKE',
+            `%${query}%`
+          )
+        ]
+      },
+      order: [['uploaded_at', 'DESC']],
+      limit,
+      offset
+    });
+
+    res.json({
+      success: true,
+      userType: userType,
+      results: rows.map(file => ({
+        id: file.id,
+        filename: file.filename,
+        originalName: file.original_name,
+        size: file.file_size,
+        uploadedBy: file.uploaded_by,
+        uploadedAt: file.uploaded_at,
+        type: file.mime_type,
+        path: file.file_path,
+        extension: file.extension,
+        downloadCount: file.download_count
+      })),
+      pagination: {
+        current: page,
+        total: Math.ceil(count / limit),
+        hasNext: (offset + limit) < count,
+        hasPrev: offset > 0,
+        totalResults: count
+      }
+    });
+
+  } catch (error) {
+    console.error('Search error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Search failed' 
+    });
+  }
+});
+
+// Error handling middleware
+app.use((err, req, res, next) => {
+  console.error('Server error:', err.message);
+  
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(400).json({
+        success: false,
+        error: 'File too large',
+        message: `File exceeds ${MAX_FILE_SIZE / (1024*1024)}MB limit`
+      });
+    }
+  }
+
+  res.status(500).json({
+    success: false,
+    error: 'Internal server error',
+    message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong'
+  });
+});
+
+// 404 handler
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'Endpoint not found',
+    userType: getUserType(req)
+  });
+});
+
+// Start server
+async function startServer() {
+  try {
+    const dbConnected = await testDatabaseConnection();
+    if (!dbConnected) {
+      console.error('❌ Cannot start server without database connection');
+      process.exit(1);
+    }
+    
+    // Get file count before starting server
+    const fileCount = await File.count();
+    
+    app.listen(PORT, () => {
+      console.log(`🚀 Support Portal API running on http://localhost:${PORT}`);
+      console.log(`📁 Environment: ${process.env.NODE_ENV || 'development'}`);
+      console.log(`📁 Database: MySQL connected`);
+      console.log(`📁 Uploads stored in: ${path.resolve(UPLOAD_DIR)}`);
+      console.log(`🔒 Security: IP-Based Access Control enabled`);
+      console.log(`💾 Using: MySQL Database (production-ready)`);
+      console.log(`📊 Total files in database: ${fileCount}`);
+      console.log(`🌐 Internal networks: 192.168.1.0/24, 10.0.0.0/8, 172.16.0.0/12`);
+      console.log(`✨ NEW: /api/check-access endpoint available for frontend`);
+    });
+  } catch (error) {
+    console.error('❌ Failed to start server:', error);
+    process.exit(1);
+  }
+}
+
+startServer();

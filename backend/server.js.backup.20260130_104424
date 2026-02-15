@@ -1,0 +1,1054 @@
+// server.js - MySQL Production Backend with STRICT Internal-Only Access Control
+require('dotenv').config();
+const express = require('express');
+const multer = require('multer');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+
+// Database imports
+const sequelize = require('./config/database');
+const File = require('./models/File');
+
+// ============ NEW: File Processing Import ============
+const FileProcessor = require('./utils/fileProcessor');
+// ====================================================
+
+// Initialize Express app
+const app = express();
+const PORT = process.env.PORT || 5000;
+const UPLOAD_DIR = process.env.UPLOAD_DIR || './uploads';
+const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE) || 10 * 1024 * 1024;
+
+// Trust proxy for accurate IP detection (if behind nginx)
+app.set('trust proxy', true);
+
+// ===== STRICT INTERNAL-ONLY MIDDLEWARE =====
+
+// Strict internal IP whitelist middleware - BLOCKS ALL EXTERNAL ACCESS
+const strictInternalMiddleware = (req, res, next) => {
+  const clientIP = req.ip.replace('::ffff:', '').replace('::1', '127.0.0.1');
+  
+  // Define STRICT internal IP ranges (192.168.1.x only for your network)
+  const internalRanges = [
+    '192.168.1.0/24',     // YOUR MAIN INTERNAL NETWORK - ADJUST THIS
+    '127.0.0.1',          // Localhost
+    '::1',                // IPv6 localhost
+  ];
+
+  // Check if IP is in internal ranges
+  const isInternal = internalRanges.some(range => {
+    if (range.includes('/')) {
+      const [subnet, bits] = range.split('/');
+      return isIPInCIDR(clientIP, subnet, parseInt(bits));
+    }
+    return clientIP === range;
+  });
+
+  if (!isInternal) {
+    console.log(`🚫 BLOCKED: External access attempt from ${clientIP} to ${req.method} ${req.url}`);
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden',
+      message: 'This portal is ONLY accessible from the internal company network',
+      clientIP: clientIP,
+      requiredNetwork: '192.168.1.x',
+      allowedRanges: internalRanges,
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  // Add user info to request for other middleware/routes
+  req.userInfo = {
+    ip: clientIP,
+    isInternal: true,
+    // Give upload access to BOTH 192.168.1.x AND 127.0.0.1/localhost
+    isInUploadRange: clientIP === '127.0.0.1' || clientIP === '::1' || isIPInCIDR(clientIP, '192.168.1.0', 24),
+    accessLevel: (clientIP === '127.0.0.1' || clientIP === '::1' || isIPInCIDR(clientIP, '192.168.1.0', 24)) ? 'full' : 'view-only'
+  };
+  
+  next();
+};
+
+// Helper function for CIDR range checking
+function isIPInCIDR(ip, subnet, bits) {
+  // Convert IP and subnet to numbers for comparison
+  const ipToNum = (ip) => {
+    return ip.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
+  };
+  
+  const mask = ~((1 << (32 - bits)) - 1) >>> 0;
+  const ipNum = ipToNum(ip);
+  const subnetNum = ipToNum(subnet);
+  
+  return (ipNum & mask) === (subnetNum & mask);
+}
+
+// Apply strict internal middleware to ALL routes
+app.use(strictInternalMiddleware);
+
+// ===== SECURITY MIDDLEWARE =====
+
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      scriptSrc: ["'self'"],
+      imgSrc: ["'self'", "data:"]
+    }
+  }
+}));
+
+app.use(cors({
+  origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  credentials: true,
+  methods: ['GET', 'POST', 'DELETE'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
+
+// Rate limiting - stricter for non-internal IPs
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: (req) => {
+    // Allow more requests for internal IPs
+    return req.userInfo.isInUploadRange ? 200 : 50;
+  },
+  message: JSON.stringify({ 
+    success: false, 
+    error: 'Too many requests' 
+  })
+});
+app.use('/api/', limiter);
+
+// ===== BASIC MIDDLEWARE =====
+
+app.use(express.json());
+app.use('/uploads', express.static(UPLOAD_DIR));
+
+// Create uploads directory
+if (!fs.existsSync(UPLOAD_DIR)) {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+// Configure multer
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, UPLOAD_DIR);
+  },
+  filename: (req, file, cb) => {
+    const uniqueName = Date.now() + '-' + Math.random().toString(36).substring(2) + path.extname(file.originalname);
+    cb(null, uniqueName);
+  }
+});
+
+const upload = multer({
+  storage: storage,
+  limits: { fileSize: MAX_FILE_SIZE },
+  fileFilter: (req, file, cb) => {
+    const allowedExtensions = /jpeg|jpg|png|gif|pdf|txt|csv|doc|docx|xlsx|xls|zip|rar|ppt|pptx|json|xml|sql|log/;
+    const extension = path.extname(file.originalname).toLowerCase().slice(1);
+    const extname = allowedExtensions.test(extension);
+    
+    const isCSV = extension === 'csv' || file.mimetype.includes('csv');
+    const isText = extension === 'txt' || file.mimetype.includes('text/plain');
+    
+    if (extname || isCSV || isText) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Invalid file type. Allowed: ${allowedExtensions}`));
+    }
+  }
+});
+
+// Database connection test
+async function testDatabaseConnection() {
+  try {
+    await sequelize.authenticate();
+    console.log('✅ Database connection established');
+    return true;
+  } catch (error) {
+    console.error('❌ Database connection failed:', error.message);
+    return false;
+  }
+}
+
+// ===== REQUEST LOGGING =====
+
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url} - IP: ${req.userInfo.ip} - Access: ${req.userInfo.accessLevel}`);
+  next();
+});
+
+// ===== ROUTES =====
+
+// NEW: Enhanced access check endpoint
+app.get('/api/access', (req, res) => {
+  try {
+    res.json({
+      success: true,
+      canUpload: req.userInfo.isInUploadRange, // 192.168.1.x OR localhost can upload
+      isInternal: true, // All reaching here are internal
+      userType: req.userInfo.isInUploadRange ? 'internal' : 'internal-viewonly',
+      clientIP: req.userInfo.ip,
+      networkInfo: {
+        requiredRange: '192.168.1.0/24',
+        currentAccess: req.userInfo.accessLevel,
+        isInUploadRange: req.userInfo.isInUploadRange,
+        timestamp: new Date().toISOString()
+      },
+      message: req.userInfo.isInUploadRange 
+        ? 'Welcome to Internal Support Portal - Full access granted' 
+        : 'Internal network detected - View access only (connect to 192.168.1.x for upload)',
+      support: {
+        contact: 'IT Support: support@company.com',
+        phone: 'x5555',
+        hours: 'Mon-Fri 8AM-6PM'
+      }
+    });
+  } catch (error) {
+    console.error('Access check error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to check access level'
+    });
+  }
+});
+
+// Network status endpoint
+app.get('/api/status', (req, res) => {
+  res.json({
+    portal: 'Internal Support Portal',
+    status: 'operational',
+    access: 'internal-only',
+    network: {
+      allowed: '192.168.1.0/24',
+      clientIP: req.userInfo.ip,
+      isInternal: true,
+      accessLevel: req.userInfo.accessLevel,
+      isInUploadRange: req.userInfo.isInUploadRange
+    },
+    security: {
+      ipFiltering: 'enabled',
+      rateLimiting: 'enabled',
+      uploadRestriction: 'strict'
+    },
+    timestamp: new Date().toISOString(),
+    version: '2.0.0'
+  });
+});
+
+// Health check with DB status
+app.get('/health', async (req, res) => {
+  try {
+    const dbConnected = await testDatabaseConnection();
+    const fileCount = await File.count();
+    
+    res.json({
+      status: dbConnected ? 'healthy' : 'unhealthy',
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+      network: {
+        ip: req.userInfo.ip,
+        accessLevel: req.userInfo.accessLevel,
+        isInUploadRange: req.userInfo.isInUploadRange
+      },
+      database: {
+        connected: dbConnected,
+        files: fileCount,
+        dialect: 'mysql'
+      },
+      storage: {
+        path: path.resolve(UPLOAD_DIR),
+        exists: fs.existsSync(UPLOAD_DIR)
+      }
+    });
+  } catch (error) {
+    res.status(503).json({
+      status: 'unhealthy',
+      error: error.message
+    });
+  }
+});
+
+// Root endpoint
+app.get('/', (req, res) => {
+  res.json({
+    message: 'INTERNAL Support Portal API',
+    version: '2.0.0',
+    environment: process.env.NODE_ENV || 'development',
+    security: 'STRICT INTERNAL-ONLY ACCESS',
+    network: {
+      clientIP: req.userInfo.ip,
+      accessLevel: req.userInfo.accessLevel,
+      isInUploadRange: req.userInfo.isInUploadRange,
+      allowedRange: '192.168.1.0/24'
+    },
+    endpoints: {
+      accessCheck: 'GET /api/access',
+      status: 'GET /api/status',
+      health: 'GET /health',
+      upload: 'POST /api/upload (192.168.1.x or localhost only)',
+      getFiles: 'GET /api/files',
+      download: 'GET /api/download/:id',
+      delete: 'DELETE /api/files/:id (192.168.1.x or localhost only)',
+      search: 'GET /api/search'
+    },
+    notice: 'This portal is ONLY accessible from the internal company network (192.168.1.x) or localhost'
+  });
+});
+
+// Upload file - 192.168.1.x OR localhost ONLY - MULTIPLE FILES
+app.post('/api/upload', (req, res, next) => {
+  if (!req.userInfo.isInUploadRange) {
+    return res.status(403).json({
+      success: false,
+      error: 'Upload access restricted',
+      message: 'Only users on 192.168.1.x network or localhost can upload files.',
+      currentIP: req.userInfo.ip,
+      requiredRange: '192.168.1.0/24 or 127.0.0.1',
+      accessLevel: req.userInfo.accessLevel
+    });
+  }
+  next();
+}, upload.array('files', 10), async (req, res) => {
+  try {
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'No files uploaded' 
+      });
+    }
+
+    console.log(`📦 Processing ${req.files.length} file(s) from ${req.userInfo.ip}`);
+    
+    const uploadedFiles = [];
+    const errors = [];
+    
+    // Process each file
+    for (const file of req.files) {
+      try {
+        const fileRecord = await File.create({
+          filename: file.filename,
+          original_name: file.originalname,
+          file_path: file.path,
+          file_size: file.size,
+          mime_type: file.mimetype,
+          extension: path.extname(file.originalname).toLowerCase(),
+          uploaded_by: req.body.uploadedBy || `Internal User (${req.userInfo.ip})`
+        });
+
+        uploadedFiles.push({
+          id: fileRecord.id,
+          filename: fileRecord.filename,
+          originalName: fileRecord.original_name,
+          size: fileRecord.file_size,
+          uploadedBy: fileRecord.uploaded_by,
+          uploadedAt: fileRecord.uploaded_at,
+          type: fileRecord.mime_type,
+          path: fileRecord.file_path,
+          extension: fileRecord.extension,
+          downloadCount: fileRecord.download_count
+        });
+        
+        console.log(`✅ Uploaded: ${file.originalname} (${Math.round(file.size / 1024)} KB)`);
+        
+      } catch (error) {
+        console.error(`❌ Failed to save ${file.originalname}:`, error.message);
+        errors.push({
+          file: file.originalname,
+          error: error.message
+        });
+      }
+    }
+    
+    const resultMessage = uploadedFiles.length === req.files.length 
+      ? `Successfully uploaded ${uploadedFiles.length} file(s)`
+      : `Uploaded ${uploadedFiles.length} of ${req.files.length} file(s)`;
+    
+    res.status(201).json({
+      success: true,
+      message: resultMessage,
+      uploadedFrom: req.userInfo.ip,
+      files: uploadedFiles,
+      totalFiles: req.files.length,
+      uploadedCount: uploadedFiles.length,
+      failedCount: errors.length,
+      totalSize: uploadedFiles.reduce((sum, f) => sum + f.size, 0),
+      ...(errors.length > 0 && { errors: errors })
+    });
+
+  } catch (error) {
+    console.error('Upload error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Upload failed',
+      message: error.message 
+    });
+  }
+});
+
+// Get all files with pagination - INTERNAL ONLY (but already filtered by middleware)
+app.get('/api/files', async (req, res) => {
+  try {
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const offset = (page - 1) * limit;
+
+    const { count, rows } = await File.findAndCountAll({
+      where: { is_active: true },
+      order: [['uploaded_at', 'DESC']],
+      limit,
+      offset
+    });
+    
+    res.json({
+      success: true,
+      userType: req.userInfo.accessLevel,
+      accessLevel: req.userInfo.accessLevel,
+      files: rows.map(file => ({
+        id: file.id,
+        filename: file.filename,
+        originalName: file.original_name,
+        size: file.file_size,
+        uploadedBy: file.uploaded_by,
+        uploadedAt: file.uploaded_at,
+        type: file.mime_type,
+        path: file.file_path,
+        extension: file.extension,
+        downloadCount: file.download_count,
+        // ============ NEW: Add processing status fields ============
+        processing_status: file.processing_status || 'pending',
+        processed_at: file.processed_at,
+        rows_extracted: file.rows_extracted || 0
+        // ===========================================================
+      })),
+      pagination: {
+        current: page,
+        total: Math.ceil(count / limit),
+        hasNext: (offset + limit) < count,
+        hasPrev: offset > 0,
+        totalFiles: count
+      },
+      networkInfo: {
+        clientIP: req.userInfo.ip,
+        isInUploadRange: req.userInfo.isInUploadRange
+      }
+    });
+  } catch (error) {
+    console.error('Get files error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Failed to fetch files' 
+    });
+  }
+});
+
+// Download file - INTERNAL ONLY
+app.get('/api/download/:id', async (req, res) => {
+  try {
+    const file = await File.findOne({
+      where: { id: req.params.id, is_active: true }
+    });
+
+    if (!file) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'File not found' 
+      });
+    }
+
+    if (!fs.existsSync(file.file_path)) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'File not found on disk' 
+      });
+    }
+
+    // Increment download count
+    await file.update({
+      download_count: file.download_count + 1
+    });
+
+    console.log(`⬇️  File downloaded by ${req.userInfo.ip}: ${file.original_name}`);
+    res.download(file.file_path, file.original_name);
+
+  } catch (error) {
+    console.error('Download error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Download failed' 
+    });
+  }
+});
+
+// Delete file - 192.168.1.x OR localhost ONLY
+app.delete('/api/files/:id', (req, res, next) => {
+  if (!req.userInfo.isInUploadRange) {
+    return res.status(403).json({
+      success: false,
+      error: 'Delete access restricted',
+      message: 'Only users on 192.168.1.x network or localhost can delete files',
+      currentIP: req.userInfo.ip,
+      requiredRange: '192.168.1.0/24 or 127.0.0.1'
+    });
+  }
+  next();
+}, async (req, res) => {
+  try {
+    const file = await File.findOne({
+      where: { id: req.params.id, is_active: true }
+    });
+
+    if (!file) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'File not found' 
+      });
+    }
+
+    // Soft delete
+    await file.update({
+      is_active: false
+    });
+
+    console.log(`🗑️  File deleted by ${req.userInfo.ip}: ${file.original_name}`);
+    
+    res.json({
+      success: true,
+      message: 'File deleted successfully',
+      deletedBy: req.userInfo.ip,
+      file: {
+        id: file.id,
+        originalName: file.original_name
+      }
+    });
+
+  } catch (error) {
+    console.error('Delete error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Delete failed' 
+    });
+  }
+});
+
+// Search files - INTERNAL ONLY
+app.get('/api/search', async (req, res) => {
+  try {
+    const query = req.query.q?.toLowerCase() || '';
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const offset = (page - 1) * limit;
+
+    const { count, rows } = await File.findAndCountAll({
+      where: {
+        is_active: true,
+        [sequelize.Op.or]: [
+          sequelize.where(
+            sequelize.fn('LOWER', sequelize.col('original_name')),
+            'LIKE',
+            `%${query}%`
+          ),
+          sequelize.where(
+            sequelize.fn('LOWER', sequelize.col('uploaded_by')),
+            'LIKE',
+            `%${query}%`
+          )
+        ]
+      },
+      order: [['uploaded_at', 'DESC']],
+      limit,
+      offset
+    });
+
+    res.json({
+      success: true,
+      accessLevel: req.userInfo.accessLevel,
+      results: rows.map(file => ({
+        id: file.id,
+        filename: file.filename,
+        originalName: file.original_name,
+        size: file.file_size,
+        uploadedBy: file.uploaded_by,
+        uploadedAt: file.uploaded_at,
+        type: file.mime_type,
+        path: file.file_path,
+        extension: file.extension,
+        downloadCount: file.download_count,
+        // ============ NEW: Add processing status fields ============
+        processing_status: file.processing_status || 'pending',
+        processed_at: file.processed_at,
+        rows_extracted: file.rows_extracted || 0
+        // ===========================================================
+      })),
+      pagination: {
+        current: page,
+        total: Math.ceil(count / limit),
+        hasNext: (offset + limit) < count,
+        hasPrev: offset > 0,
+        totalResults: count
+      },
+      networkInfo: {
+        clientIP: req.userInfo.ip,
+        isInUploadRange: req.userInfo.isInUploadRange
+      }
+    });
+
+  } catch (error) {
+    console.error('Search error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Search failed' 
+    });
+  }
+});
+
+// ============================================================
+// ============ NEW: FILE PROCESSING ROUTES ==================
+// ============================================================
+
+/**
+ * NEW ROUTE 1: Process a file and extract data
+ * POST /api/process/:id
+ */
+// UPDATED FILE PROCESSING ROUTE FOR CSV_TRANSACTIONS TABLE
+// Replace the existing /api/process/:id route in server.js
+// ============================================================
+
+/**
+ * Process a file and extract data into csv_transactions table
+ * POST /api/process/:id
+ */
+app.post('/api/process/:id', (req, res, next) => {
+  if (!req.userInfo.isInUploadRange) {
+    return res.status(403).json({
+      success: false,
+      error: 'Process access restricted',
+      message: 'Only users on 192.168.1.x network or localhost can process files',
+      currentIP: req.userInfo.ip
+    });
+  }
+  next();
+}, async (req, res) => {
+  const fileId = req.params.id;
+  
+  try {
+    // Get file info from database
+    const file = await File.findOne({
+      where: { id: fileId, is_active: true }
+    });
+    
+    if (!file) {
+      return res.status(404).json({ 
+        success: false, 
+        error: 'File not found' 
+      });
+    }
+    
+    const filePath = file.file_path;
+    
+    // Check if file exists on disk
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ 
+        success: false, 
+        error: 'File not found on disk' 
+      });
+    }
+    
+    // Update status to processing
+    await file.update({
+      processing_status: 'processing'
+    });
+    
+    console.log(`⚙️  Processing file: ${file.original_name} (ID: ${fileId})`);
+    
+    // Process the file
+    const extractedData = await FileProcessor.processFile(filePath, file.mime_type);
+    
+    let rowsInserted = 0;
+    
+    // ============ NEW: Insert into csv_transactions table ============
+    if (extractedData.type === 'csv' || extractedData.type === 'excel') {
+      console.log(`   Processing ${extractedData.rows.length} rows...`);
+      
+      for (let rowIndex = 0; rowIndex < extractedData.rows.length; rowIndex++) {
+        const row = extractedData.rows[rowIndex];
+        
+        // Extract the three columns we need
+        const refno = row.refno || row.RefNo || row.REFNO || '';
+        const accountno = row.accountno || row.AccountNo || row.ACCOUNTNO || row.account_no || '';
+        const amount = row.amount || row.Amount || row.AMOUNT || '0';
+        
+        // Skip rows with missing critical data
+        if (rowIndex < 3) {  // Only log first 3 rows
+  console.log(`Row ${rowIndex + 1}:`, { refno, accountno, amount });
+}
+        
+        
+        if (!refno || !accountno || !amount) {
+          console.log(`   ⚠️  Skipping row ${rowIndex + 1}: Missing data (refno=${refno}, accountno=${accountno}, amount=${amount})`);
+          continue;
+        }
+        
+        // Clean amount value (remove any non-numeric characters except decimal point)
+        const cleanAmount = String(amount).replace(/[^0-9.-]/g, '') || '0';
+        
+        try {
+          // Insert directly into csv_transactions table
+          await sequelize.query(
+  `INSERT INTO csv_transactions (file_id, \`row_number\`, refno, accountno, amount) 
+   VALUES (?, ?, ?, ?, ?)`,
+  {
+    replacements: [
+      fileId,
+      rowIndex + 1,
+      refno,
+      accountno,
+      parseFloat(cleanAmount)
+    ]
+  }
+);
+          rowsInserted++;
+          
+          // Show progress every 50 rows
+          if ((rowIndex + 1) % 50 === 0) {
+            console.log(`   Processed ${rowIndex + 1}/${extractedData.rows.length} rows...`);
+          }
+        } catch (insertError) {
+          console.error(`   ❌ Failed to insert row ${rowIndex + 1}:`, insertError.message);
+        }
+      }
+      
+      console.log(`   ✅ Inserted ${rowsInserted} transactions from ${extractedData.rows.length} rows`);
+      
+    } else {
+      // For non-CSV files, you might want different handling
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported file type',
+        message: 'Only CSV and Excel files can be processed into transactions',
+        fileType: extractedData.type
+      });
+    }
+    
+    // Update file status to completed
+    await file.update({
+      processing_status: 'completed',
+      processed_at: new Date(),
+      rows_extracted: rowsInserted
+    });
+    
+    console.log(`✅ Processing complete: ${file.original_name} - ${rowsInserted} transactions extracted`);
+    
+    res.json({
+      success: true,
+      message: 'File processed successfully',
+      data: {
+        fileId: fileId,
+        fileName: file.original_name,
+        transactionsExtracted: rowsInserted,
+        dataType: extractedData.type,
+        processingStatus: 'completed',
+        processedBy: req.userInfo.ip
+      }
+    });
+    
+  } catch (error) {
+    console.error('Processing error:', error);
+    
+    // Update status to failed
+    try {
+      const file = await File.findOne({ where: { id: fileId } });
+      if (file) {
+        await file.update({
+          processing_status: 'failed',
+          processing_error: error.message
+        });
+      }
+    } catch (updateError) {
+      console.error('Failed to update error status:', updateError);
+    }
+    
+    res.status(500).json({
+      success: false,
+      error: 'Failed to process file',
+      details: error.message
+    });
+  }
+});
+
+/**
+ * NEW ROUTE: Get transactions from a specific file
+ * GET /api/transactions/:fileId
+ */
+app.get('/api/transactions/:fileId', async (req, res) => {
+  const fileId = req.params.fileId;
+  const page = parseInt(req.query.page) || 1;
+  const limit = parseInt(req.query.limit) || 50;
+  const offset = (page - 1) * limit;
+  
+  try {
+    // Get file info
+    const file = await File.findOne({
+      where: { id: fileId, is_active: true }
+    });
+    
+    if (!file) {
+      return res.status(404).json({ 
+        success: false, 
+        error: 'File not found' 
+      });
+    }
+    
+    // Get transactions
+    const [transactions] = await sequelize.query(
+      `SELECT 
+        id,
+        row_number,
+        refno,
+        accountno,
+        amount,
+        created_at
+       FROM csv_transactions 
+       WHERE file_id = ? 
+       ORDER BY row_number
+       LIMIT ? OFFSET ?`,
+      {
+        replacements: [fileId, limit, offset]
+      }
+    );
+    
+    // Get total count
+    const [countResult] = await sequelize.query(
+      `SELECT COUNT(*) as total FROM csv_transactions WHERE file_id = ?`,
+      {
+        replacements: [fileId]
+      }
+    );
+    
+    const total = countResult[0].total;
+    
+    res.json({
+      success: true,
+      file: {
+        id: file.id,
+        name: file.original_name,
+        processedAt: file.processed_at,
+        totalTransactions: total
+      },
+      transactions: transactions,
+      pagination: {
+        current: page,
+        total: Math.ceil(total / limit),
+        hasNext: (offset + limit) < total,
+        hasPrev: offset > 0,
+        totalRecords: total
+      }
+    });
+    
+  } catch (error) {
+    console.error('Get transactions error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Failed to fetch transactions' 
+    });
+  }
+});
+
+/**
+ * NEW ROUTE: Search transactions across all files
+ * GET /api/transactions/search?q=value
+ */
+app.get('/api/transactions/search', async (req, res) => {
+  const query = req.query.q || '';
+  const page = parseInt(req.query.page) || 1;
+  const limit = parseInt(req.query.limit) || 50;
+  const offset = (page - 1) * limit;
+  
+  if (!query) {
+    return res.status(400).json({
+      success: false,
+      error: 'Search query is required'
+    });
+  }
+  
+  try {
+    const [transactions] = await sequelize.query(
+      `SELECT 
+        ct.id,
+        ct.file_id,
+        f.original_name as file_name,
+        ct.row_number,
+        ct.refno,
+        ct.accountno,
+        ct.amount,
+        ct.created_at
+       FROM csv_transactions ct
+       JOIN files f ON ct.file_id = f.id
+       WHERE ct.refno LIKE ? 
+          OR ct.accountno LIKE ?
+          OR CAST(ct.amount AS CHAR) LIKE ?
+       ORDER BY ct.created_at DESC
+       LIMIT ? OFFSET ?`,
+      {
+        replacements: [`%${query}%`, `%${query}%`, `%${query}%`, limit, offset]
+      }
+    );
+    
+    const [countResult] = await sequelize.query(
+      `SELECT COUNT(*) as total 
+       FROM csv_transactions ct
+       WHERE ct.refno LIKE ? 
+          OR ct.accountno LIKE ?
+          OR CAST(ct.amount AS CHAR) LIKE ?`,
+      {
+        replacements: [`%${query}%`, `%${query}%`, `%${query}%`]
+      }
+    );
+    
+    const total = countResult[0].total;
+    
+    res.json({
+      success: true,
+      query: query,
+      results: transactions,
+      pagination: {
+        current: page,
+        total: Math.ceil(total / limit),
+        hasNext: (offset + limit) < total,
+        hasPrev: offset > 0,
+        totalResults: total
+      }
+    });
+    
+  } catch (error) {
+    console.error('Search error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Search failed' 
+    });
+  }
+});
+
+/**
+ * NEW ROUTE: Get transaction statistics
+ * GET /api/transactions/stats
+ */
+app.get('/api/transactions/stats', async (req, res) => {
+  try {
+    const [stats] = await sequelize.query(`
+      SELECT 
+        COUNT(*) as total_transactions,
+        COUNT(DISTINCT file_id) as total_files,
+        SUM(amount) as total_amount,
+        AVG(amount) as average_amount,
+        MIN(amount) as min_amount,
+        MAX(amount) as max_amount
+      FROM csv_transactions
+    `);
+    
+    res.json({
+      success: true,
+      statistics: stats[0],
+      timestamp: new Date().toISOString()
+    });
+    
+  } catch (error) {
+    console.error('Stats error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to get statistics'
+    });
+  }
+});
+
+// ============================================================================================
+// ============ END OF NEW ROUTES ============================
+// ============================================================
+
+// Error handling middleware
+app.use((err, req, res, next) => {
+  console.error('Server error:', err.message);
+  
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(400).json({
+        success: false,
+        error: 'File too large',
+        message: `File exceeds ${MAX_FILE_SIZE / (1024*1024)}MB limit`
+      });
+    }
+  }
+
+  res.status(500).json({
+    success: false,
+    error: 'Internal server error',
+    message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong'
+  });
+});
+
+// 404 handler
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'Endpoint not found',
+    clientIP: req.userInfo.ip,
+    accessLevel: req.userInfo.accessLevel
+  });
+});
+
+// Start server
+async function startServer() {
+  try {
+    const dbConnected = await testDatabaseConnection();
+    if (!dbConnected) {
+      console.error('❌ Cannot start server without database connection');
+      process.exit(1);
+    }
+    
+    // Get file count
+    const fileCount = await File.count();
+    
+    app.listen(PORT, () => {
+      console.log(`
+🚀 INTERNAL SUPPORT PORTAL API
+📍 Running on: http://localhost:${PORT}
+📁 Environment: ${process.env.NODE_ENV || 'development'}
+💾 Database: MySQL connected
+📊 Total files: ${fileCount}
+
+🔒 SECURITY STATUS: STRICT INTERNAL-ONLY ACCESS
+✅ Only accessible from: 192.168.1.0/24 OR localhost
+✅ Upload/Delete/Process: 192.168.1.x OR localhost ONLY
+✅ All external IPs: BLOCKED
+
+📁 Uploads stored in: ${path.resolve(UPLOAD_DIR)}
+🌐 CORS Origin: ${process.env.CORS_ORIGIN || 'http://localhost:5173'}
+
+✨ Endpoints:
+   /api/access - Check network access
+   /api/status - System status
+   /health - Health check
+   /api/upload - Upload files (192.168.1.x or localhost only)
+   /api/files - List files
+   /api/download/:id - Download file
+   /api/files/:id - Delete file (192.168.1.x or localhost only)
+   
+   🆕 FILE PROCESSING:
+   /api/process/:id - Process file (192.168.1.x or localhost only)
+   /api/data/:id - Get extracted data
+   /api/process/status/:id - Get processing status
+   /api/process/batch - Batch process files
+   /api/process/stats - Get processing statistics
+      `);
+    });
+  } catch (error) {
+    console.error('❌ Failed to start server:', error);
+    process.exit(1);
+  }
+}
+
+startServer();

@@ -1,0 +1,11 @@
+{
+  "verbose": true,
+  "ignore": [".git", "node_modules", "uploads"],
+  "watch": ["server.js", "routes/", "models/", "config/", "utils/"],
+  "ext": "js,json",
+  "exec": "node server.js",
+  "env": {
+    "NODE_ENV": "development",
+    "PORT": "5000"
+  }
+}

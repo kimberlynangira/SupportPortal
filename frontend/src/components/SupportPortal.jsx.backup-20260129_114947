@@ -1,0 +1,835 @@
+import React, { useState, useEffect } from 'react';
+import axios from 'axios';
+import { 
+  Upload, File, Download, Trash2, Search, CheckCircle, 
+  AlertCircle, Loader, Shield, Lock, FolderPlus, Calendar,
+  ChevronRight, Home, Grid, List, X, Clock, Filter,
+  BarChart3, User, Settings, LogOut, Folder, ChevronLeft
+} from 'lucide-react';
+
+const API_URL = 'http://localhost:5000/api';
+
+// Folder component with uniform icon
+const FolderCard = ({ folder, onClick, isSelected }) => {
+  return (
+    <div 
+      onClick={() => onClick(folder)}
+      className={`
+        bg-white rounded-2xl shadow-sm border-2 transition-all duration-300
+        hover:shadow-md hover:border-blue-200 hover:scale-[1.02] cursor-pointer
+        ${isSelected ? 'border-blue-500 bg-blue-50' : 'border-gray-100'}
+        p-5 flex flex-col items-center justify-center text-center
+      `}
+    >
+      <div className="mb-4">
+        <div className="w-16 h-16 bg-gradient-to-br from-blue-100 to-blue-50 rounded-2xl flex items-center justify-center mb-2">
+          <Folder className="text-blue-600" size={32} />
+        </div>
+      </div>
+      <h3 className="font-semibold text-gray-800 text-lg mb-1">{folder.name}</h3>
+      <div className="text-sm text-gray-500 flex items-center gap-2">
+        <File size={14} />
+        <span>{folder.fileCount} files</span>
+        <span>•</span>
+        <span>{folder.totalSize}</span>
+      </div>
+      <div className="mt-3 text-xs font-medium px-3 py-1 rounded-full bg-gray-100 text-gray-700">
+        {folder.dateLabel}
+      </div>
+    </div>
+  );
+};
+
+// Upload progress component
+const UploadProgress = ({ progress, fileName, status }) => {
+  return (
+    <div className="bg-white rounded-xl p-4 shadow-sm border border-gray-200 mb-3">
+      <div className="flex justify-between items-center mb-2">
+        <span className="font-medium text-gray-800 text-sm truncate max-w-[200px]">
+          {status === 'completed' ? '✅' : status === 'failed' ? '❌' : '📤'} {fileName}
+        </span>
+        <span className="text-sm font-bold text-blue-600">{progress}%</span>
+      </div>
+      <div className="w-full bg-gray-200 rounded-full h-2">
+        <div 
+          className={`h-2 rounded-full transition-all duration-300 ${
+            status === 'completed' ? 'bg-green-500' : 
+            status === 'failed' ? 'bg-red-500' : 'bg-blue-500'
+          }`}
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+      <div className="flex justify-between mt-1 text-xs text-gray-500">
+        <span>{status === 'uploading' ? 'Uploading...' : status === 'completed' ? 'Complete' : 'Failed'}</span>
+        <span>{progress === 100 ? 'Done' : `${progress}% complete`}</span>
+      </div>
+    </div>
+  );
+};
+
+const SupportPortal = () => {
+  const [files, setFiles] = useState([]);
+  const [folders, setFolders] = useState([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [notification, setNotification] = useState(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [activeUploads, setActiveUploads] = useState([]);
+  
+  // Folder states
+  const [selectedFolder, setSelectedFolder] = useState(null);
+  const [showNewFolderModal, setShowNewFolderModal] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [viewMode, setViewMode] = useState('grid'); // 'grid' or 'list'
+  
+  // User access state
+  const [userAccess, setUserAccess] = useState({
+    canUpload: false,
+    isInternal: false,
+    isLoading: true,
+    error: null,
+    clientIP: null,
+    userType: null,
+    networkInfo: null
+  });
+
+  // Dashboard stats
+  const [stats, setStats] = useState({
+    todayFiles: 0,
+    todaySize: '0 MB',
+    weekFiles: 0,
+    weekSize: '0 MB',
+    totalFolders: 0,
+    lastUpload: 'None'
+  });
+
+  useEffect(() => {
+    checkUserAccess();
+    fetchFolders();
+    fetchDashboardStats();
+  }, []);
+
+  useEffect(() => {
+    if (selectedFolder) {
+      fetchFilesInFolder(selectedFolder.id);
+    } else {
+      fetchAllFiles();
+    }
+  }, [selectedFolder]);
+
+  const checkUserAccess = async () => {
+    try {
+      const response = await axios.get(`${API_URL}/access`);
+      if (response.data.success) {
+        setUserAccess({
+          canUpload: response.data.canUpload,
+          isInternal: response.data.isInternal,
+          userType: response.data.userType,
+          clientIP: response.data.clientIP,
+          networkInfo: response.data.networkInfo,
+          isLoading: false,
+          error: null
+        });
+      }
+    } catch (error) {
+      setUserAccess({
+        canUpload: false,
+        isInternal: false,
+        isLoading: false,
+        error: error.response?.data?.message || 'Access check failed'
+      });
+    }
+  };
+
+  const fetchFolders = async () => {
+    try {
+      const response = await axios.get(`${API_URL}/folders`);
+      if (response.data.success) {
+        setFolders(response.data.folders.map(folder => ({
+          ...folder,
+          dateLabel: getDateLabel(folder.name)
+        })));
+      }
+    } catch (error) {
+      console.error('Error fetching folders:', error);
+    }
+  };
+
+  const fetchDashboardStats = async () => {
+    try {
+      const response = await axios.get(`${API_URL}/stats`);
+      if (response.data.success) {
+        setStats(response.data.stats);
+      }
+    } catch (error) {
+      console.error('Error fetching stats:', error);
+    }
+  };
+
+  const fetchAllFiles = async () => {
+    try {
+      setIsLoading(true);
+      const response = await axios.get(`${API_URL}/files`);
+      if (response.data.success) {
+        setFiles(response.data.files);
+      }
+    } catch (error) {
+      console.error('Error fetching files:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const fetchFilesInFolder = async (folderId) => {
+    try {
+      setIsLoading(true);
+      const response = await axios.get(`${API_URL}/folders/${folderId}/files`);
+      if (response.data.success) {
+        setFiles(response.data.files);
+      }
+    } catch (error) {
+      console.error('Error fetching folder files:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const getDateLabel = (folderName) => {
+    if (folderName === getTodayDate()) return 'Today';
+    if (folderName === getYesterdayDate()) return 'Yesterday';
+    
+    const date = new Date(folderName);
+    if (!isNaN(date.getTime())) {
+      const diffDays = Math.floor((new Date() - date) / (1000 * 60 * 60 * 24));
+      if (diffDays < 7) return `${diffDays} days ago`;
+    }
+    
+    return folderName;
+  };
+
+  const getTodayDate = () => {
+    const today = new Date();
+    return today.toISOString().split('T')[0]; // YYYY-MM-DD
+  };
+
+  const getYesterdayDate = () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    return yesterday.toISOString().split('T')[0];
+  };
+
+  const createNewFolder = async () => {
+    if (!newFolderName.trim()) {
+      showNotification('Please enter a folder name', 'error');
+      return;
+    }
+
+    try {
+      const response = await axios.post(`${API_URL}/folders`, {
+        name: newFolderName || getTodayDate(),
+        description: `MPESA Reports - ${newFolderName || getTodayDate()}`
+      });
+
+      if (response.data.success) {
+        showNotification('Folder created successfully!', 'success');
+        setShowNewFolderModal(false);
+        setNewFolderName('');
+        fetchFolders();
+        
+        // Auto-select the new folder
+        if (response.data.folder) {
+          setSelectedFolder(response.data.folder);
+        }
+      }
+    } catch (error) {
+      showNotification('Failed to create folder', 'error');
+    }
+  };
+
+  const uploadFile = async (file) => {
+    if (!userAccess.canUpload) {
+      showNotification('Upload permission required', 'error');
+      return;
+    }
+
+    const uploadId = Date.now().toString();
+    const newUpload = {
+      id: uploadId,
+      name: file.name,
+      size: file.size,
+      status: 'uploading',
+      progress: 0
+    };
+
+    setActiveUploads(prev => [...prev, newUpload]);
+
+    try {
+      const formData = new FormData();
+      formData.append('files', file);
+      formData.append('folderId', selectedFolder?.id || null);
+
+      const response = await axios.post(`${API_URL}/upload`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: (progressEvent) => {
+          const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+          setActiveUploads(prev => prev.map(upload => 
+            upload.id === uploadId ? { ...upload, progress: percentCompleted } : upload
+          ));
+        }
+      });
+
+      if (response.data.success) {
+        setActiveUploads(prev => prev.map(upload => 
+          upload.id === uploadId ? { ...upload, status: 'completed', progress: 100 } : upload
+        ));
+
+        // Add to files list
+        if (response.data.files?.[0]) {
+          setFiles(prev => [response.data.files[0], ...prev]);
+        }
+
+        showNotification(`${file.name} uploaded successfully!`, 'success');
+        
+        // Refresh stats
+        fetchDashboardStats();
+
+        // Remove from active uploads after 3 seconds
+        setTimeout(() => {
+          setActiveUploads(prev => prev.filter(u => u.id !== uploadId));
+        }, 3000);
+
+      }
+    } catch (error) {
+      setActiveUploads(prev => prev.map(upload => 
+        upload.id === uploadId ? { ...upload, status: 'failed', progress: 0 } : upload
+      ));
+      showNotification(`Failed to upload ${file.name}`, 'error');
+    }
+  };
+
+  const handleFileUpload = async (event) => {
+    const selectedFiles = Array.from(event.target.files);
+    for (const file of selectedFiles) {
+      await uploadFile(file);
+    }
+    event.target.value = '';
+  };
+
+  const handleDragOver = (e) => {
+    e.preventDefault();
+    if (userAccess.canUpload) {
+      setIsDragging(true);
+    }
+  };
+
+  const handleDragLeave = () => {
+    setIsDragging(false);
+  };
+
+  const handleDrop = async (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    
+    if (!userAccess.canUpload) {
+      showNotification('Upload permission required', 'error');
+      return;
+    }
+    
+    const droppedFiles = Array.from(e.dataTransfer.files);
+    for (const file of droppedFiles) {
+      await uploadFile(file);
+    }
+  };
+
+  const showNotification = (message, type = 'success') => {
+    setNotification({ message, type });
+    setTimeout(() => setNotification(null), 3000);
+  };
+
+  // Render blocked screen (same as before)
+  if (userAccess.error?.includes('BLOCKED') && !userAccess.isLoading) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-gray-50 to-gray-100 flex items-center justify-center p-4">
+        {/* ... blocked screen UI ... */}
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-50/50 to-indigo-50/50">
+      {/* Top Navigation */}
+      <nav className="bg-white/80 backdrop-blur-lg border-b border-gray-200 px-6 py-4">
+        <div className="max-w-7xl mx-auto flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="bg-gradient-to-br from-blue-500 to-blue-600 w-10 h-10 rounded-xl flex items-center justify-center">
+              <Folder className="text-white" size={24} />
+            </div>
+            <div>
+              <h1 className="text-2xl font-bold bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">
+                MPESA Reports Portal
+              </h1>
+              <p className="text-sm text-gray-500">Upload, organize, and manage reports</p>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-4">
+            {userAccess.isLoading ? (
+              <div className="flex items-center gap-2 text-gray-500">
+                <Loader className="animate-spin" size={16} />
+                <span className="text-sm">Checking...</span>
+              </div>
+            ) : userAccess.canUpload ? (
+              <div className="flex items-center gap-2 bg-gradient-to-r from-green-500 to-emerald-500 text-white px-4 py-2 rounded-full">
+                <Shield size={16} />
+                <span className="font-semibold text-sm">Full Access</span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 bg-gray-100 text-gray-700 px-4 py-2 rounded-full">
+                <Lock size={16} />
+                <span className="font-semibold text-sm">View Only</span>
+              </div>
+            )}
+            
+            <div className="flex items-center gap-2">
+              <button className="p-2 hover:bg-gray-100 rounded-lg transition-colors">
+                <User size={20} />
+              </button>
+              <button className="p-2 hover:bg-gray-100 rounded-lg transition-colors">
+                <Settings size={20} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </nav>
+
+      {/* Main Content */}
+      <div className="max-w-7xl mx-auto px-6 py-8">
+        {/* Dashboard Stats */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+          <div className="bg-white rounded-2xl shadow-sm p-6 border border-gray-200">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-sm text-gray-500 mb-1">Today's Uploads</p>
+                <p className="text-2xl font-bold text-gray-800">{stats.todayFiles} files</p>
+                <p className="text-sm text-gray-500">{stats.todaySize}</p>
+              </div>
+              <div className="bg-blue-50 p-3 rounded-xl">
+                <Clock className="text-blue-600" size={24} />
+              </div>
+            </div>
+          </div>
+          
+          <div className="bg-white rounded-2xl shadow-sm p-6 border border-gray-200">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-sm text-gray-500 mb-1">This Week</p>
+                <p className="text-2xl font-bold text-gray-800">{stats.weekFiles} files</p>
+                <p className="text-sm text-gray-500">{stats.weekSize}</p>
+              </div>
+              <div className="bg-green-50 p-3 rounded-xl">
+                <Calendar className="text-green-600" size={24} />
+              </div>
+            </div>
+          </div>
+          
+          <div className="bg-white rounded-2xl shadow-sm p-6 border border-gray-200">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-sm text-gray-500 mb-1">Total Folders</p>
+                <p className="text-2xl font-bold text-gray-800">{folders.length}</p>
+                <p className="text-sm text-gray-500">Organized by date</p>
+              </div>
+              <div className="bg-purple-50 p-3 rounded-xl">
+                <Folder className="text-purple-600" size={24} />
+              </div>
+            </div>
+          </div>
+          
+          <div className="bg-white rounded-2xl shadow-sm p-6 border border-gray-200">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-sm text-gray-500 mb-1">Last Upload</p>
+                <p className="text-2xl font-bold text-gray-800 truncate">{stats.lastUpload}</p>
+                <p className="text-sm text-gray-500">Most recent activity</p>
+              </div>
+              <div className="bg-amber-50 p-3 rounded-xl">
+                <Upload className="text-amber-600" size={24} />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Folders Section */}
+        <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6 mb-8">
+          <div className="flex items-center justify-between mb-6">
+            <div>
+              <h2 className="text-2xl font-bold text-gray-800 flex items-center gap-2">
+                <Folder className="text-blue-600" size={24} />
+                MPESA Reports Folders
+                {selectedFolder && (
+                  <ChevronRight className="text-gray-400 mx-2" size={20} />
+                )}
+              </h2>
+              <p className="text-gray-500">Organized by date for easy access</p>
+            </div>
+            
+            <div className="flex items-center gap-3">
+              {selectedFolder && (
+                <button
+                  onClick={() => setSelectedFolder(null)}
+                  className="flex items-center gap-2 text-gray-600 hover:text-gray-800 px-4 py-2 hover:bg-gray-100 rounded-lg transition-colors"
+                >
+                  <ChevronLeft size={18} />
+                  Back to All
+                </button>
+              )}
+              
+              {userAccess.canUpload && (
+                <button
+                  onClick={() => setShowNewFolderModal(true)}
+                  className="bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white px-4 py-2.5 rounded-lg font-semibold flex items-center gap-2 shadow-sm hover:shadow transition-all duration-300"
+                >
+                  <FolderPlus size={18} />
+                  New Folder
+                </button>
+              )}
+            </div>
+          </div>
+
+          {!selectedFolder ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
+              {folders.map(folder => (
+                <FolderCard
+                  key={folder.id}
+                  folder={folder}
+                  onClick={setSelectedFolder}
+                  isSelected={false}
+                />
+              ))}
+              
+              {folders.length === 0 && (
+                <div className="col-span-full text-center py-12">
+                  <Folder className="mx-auto mb-4 text-gray-300" size={48} />
+                  <h3 className="text-lg font-medium text-gray-500 mb-2">No folders yet</h3>
+                  <p className="text-gray-400 mb-6">Create your first folder to organize MPESA reports</p>
+                  {userAccess.canUpload && (
+                    <button
+                      onClick={() => setShowNewFolderModal(true)}
+                      className="bg-blue-500 hover:bg-blue-600 text-white px-6 py-3 rounded-lg font-semibold inline-flex items-center gap-2"
+                    >
+                      <FolderPlus size={18} />
+                      Create First Folder
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="mb-6">
+              <div className="bg-blue-50 border border-blue-200 rounded-2xl p-6">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-4">
+                    <div className="bg-white p-3 rounded-xl shadow-sm">
+                      <Folder className="text-blue-600" size={32} />
+                    </div>
+                    <div>
+                      <h3 className="text-xl font-bold text-gray-800">{selectedFolder.name}</h3>
+                      <p className="text-gray-600">MPESA Reports • {selectedFolder.fileCount || 0} files</p>
+                    </div>
+                  </div>
+                  <div className="text-sm text-gray-500">
+                    Created: {new Date(selectedFolder.createdAt).toLocaleDateString()}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Upload Zone - Only for authorized users */}
+        {userAccess.canUpload && !selectedFolder && (
+          <div className="bg-gradient-to-br from-white to-blue-50 rounded-2xl shadow-lg border-2 border-dashed border-blue-200 p-8 mb-8 transition-all duration-300 hover:border-blue-300">
+            <div className="text-center max-w-2xl mx-auto">
+              <div className="inline-flex items-center justify-center w-20 h-20 bg-gradient-to-br from-blue-100 to-blue-50 rounded-3xl mb-6">
+                <Upload className="text-blue-600" size={32} />
+              </div>
+              
+              <h2 className="text-2xl font-bold text-gray-800 mb-3">Upload MPESA Reports</h2>
+              <p className="text-gray-600 mb-6">
+                Drag & drop files here or click to browse
+                <br />
+                <span className="text-sm text-gray-500">
+                  Supports: CSV, PDF, Images • Max 10MB
+                </span>
+              </p>
+              
+              <div className="flex flex-col sm:flex-row gap-4 justify-center">
+                <label className="inline-block">
+                  <input
+                    type="file"
+                    multiple
+                    onChange={handleFileUpload}
+                    className="hidden"
+                    accept=".csv,.pdf,.txt,.jpg,.jpeg,.png,.gif,.doc,.docx,.xls,.xlsx,.zip"
+                  />
+                  <span className="bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white px-6 py-3 rounded-lg cursor-pointer transition-all duration-300 inline-block font-semibold shadow-md hover:shadow-lg flex items-center gap-2">
+                    <Upload size={18} />
+                    Choose Files
+                  </span>
+                </label>
+                
+                <button
+                  onClick={() => {
+                    // Auto-create today's folder if none exists
+                    const todayFolder = folders.find(f => f.name === getTodayDate());
+                    if (todayFolder) {
+                      setSelectedFolder(todayFolder);
+                    } else {
+                      setNewFolderName(getTodayDate());
+                      setShowNewFolderModal(true);
+                    }
+                  }}
+                  className="bg-gradient-to-r from-green-500 to-emerald-500 hover:from-green-600 hover:to-emerald-600 text-white px-6 py-3 rounded-lg cursor-pointer transition-all duration-300 inline-block font-semibold shadow-md hover:shadow-lg flex items-center gap-2"
+                >
+                  <FolderPlus size={18} />
+                  Upload to Today's Folder
+                </button>
+              </div>
+              
+              <div className="mt-6 text-sm text-gray-500 flex items-center justify-center gap-4">
+                <span className="flex items-center gap-1">
+                  <Shield size={14} className="text-green-500" />
+                  Secure uploads
+                </span>
+                <span className="flex items-center gap-1">
+                  <Lock size={14} className="text-blue-500" />
+                  Internal network only
+                </span>
+                <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded">
+                  IP: {userAccess.clientIP || '127.0.0.1'}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Uploads */}
+        {activeUploads.length > 0 && (
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6 mb-8">
+            <h3 className="text-lg font-bold text-gray-800 mb-4 flex items-center gap-2">
+              <Upload className="text-blue-600" size={20} />
+              Active Uploads ({activeUploads.length})
+            </h3>
+            <div className="space-y-3">
+              {activeUploads.map(upload => (
+                <UploadProgress
+                  key={upload.id}
+                  progress={upload.progress}
+                  fileName={upload.name}
+                  status={upload.status}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Files Section */}
+        <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
+          <div className="flex items-center justify-between mb-6">
+            <div>
+              <h2 className="text-2xl font-bold text-gray-800 flex items-center gap-2">
+                <File className="text-blue-600" size={24} />
+                {selectedFolder ? `Files in "${selectedFolder.name}"` : 'All Files'}
+                <span className="text-gray-500 font-normal">({files.length})</span>
+              </h2>
+            </div>
+            
+            <div className="flex items-center gap-4">
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={18} />
+                <input
+                  type="text"
+                  placeholder="Search files..."
+                  className="pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                />
+              </div>
+              
+              <div className="flex border border-gray-300 rounded-lg overflow-hidden">
+                <button
+                  onClick={() => setViewMode('grid')}
+                  className={`p-2 ${viewMode === 'grid' ? 'bg-blue-50 text-blue-600' : 'text-gray-600'}`}
+                >
+                  <Grid size={18} />
+                </button>
+                <button
+                  onClick={() => setViewMode('list')}
+                  className={`p-2 ${viewMode === 'list' ? 'bg-blue-50 text-blue-600' : 'text-gray-600'}`}
+                >
+                  <List size={18} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Files List/Grid */}
+          {isLoading ? (
+            <div className="text-center py-12">
+              <Loader className="mx-auto mb-4 text-blue-600 animate-spin" size={32} />
+              <p className="text-gray-500">Loading files...</p>
+            </div>
+          ) : files.length === 0 ? (
+            <div className="text-center py-12">
+              <File className="mx-auto mb-4 text-gray-300" size={48} />
+              <h3 className="text-lg font-medium text-gray-500 mb-2">No files found</h3>
+              <p className="text-gray-400">
+                {selectedFolder 
+                  ? 'Upload files to this folder to see them here'
+                  : 'No files available. Create a folder and upload files.'
+                }
+              </p>
+            </div>
+          ) : viewMode === 'grid' ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {files.map(file => (
+                <FileCard key={file.id} file={file} />
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {files.map(file => (
+                <FileRow key={file.id} file={file} />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* New Folder Modal */}
+      {showNewFolderModal && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6 animate-fade-in">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-xl font-bold text-gray-800">Create New Folder</h3>
+              <button
+                onClick={() => setShowNewFolderModal(false)}
+                className="p-1 hover:bg-gray-100 rounded-lg"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            
+            <div className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">
+                  Folder Name
+                </label>
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder={getTodayDate()}
+                  className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                />
+                <p className="text-sm text-gray-500 mt-2">
+                  We recommend using dates like "{getTodayDate()}" for organization
+                </p>
+              </div>
+              
+              <div className="flex gap-3 pt-4">
+                <button
+                  onClick={() => {
+                    setShowNewFolderModal(false);
+                    setNewFolderName('');
+                  }}
+                  className="flex-1 px-4 py-2.5 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={createNewFolder}
+                  className="flex-1 bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white px-4 py-2.5 rounded-lg font-semibold transition-all duration-300"
+                >
+                  Create Folder
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Notification */}
+      {notification && (
+        <div className={`fixed bottom-4 right-4 z-50 px-4 py-3 rounded-lg shadow-lg flex items-center gap-2 animate-slide-up ${
+          notification.type === 'success' 
+            ? 'bg-gradient-to-r from-green-500 to-emerald-500 text-white' 
+            : 'bg-gradient-to-r from-red-500 to-rose-500 text-white'
+        }`}>
+          {notification.type === 'success' ? (
+            <CheckCircle size={20} />
+          ) : (
+            <AlertCircle size={20} />
+          )}
+          <span>{notification.message}</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// Helper components for File views
+const FileCard = ({ file }) => (
+  <div className="bg-white border border-gray-200 rounded-xl p-4 hover:shadow-md transition-shadow duration-300">
+    <div className="flex items-start gap-3 mb-3">
+      <div className="bg-blue-50 p-2.5 rounded-lg">
+        <File className="text-blue-600" size={20} />
+      </div>
+      <div className="flex-1 min-w-0">
+        <h4 className="font-semibold text-gray-800 truncate">{file.originalName}</h4>
+        <p className="text-sm text-gray-500">{file.extension?.toUpperCase()} • {formatFileSize(file.size)}</p>
+      </div>
+    </div>
+    <div className="flex items-center justify-between text-sm text-gray-500">
+      <span>{new Date(file.uploadedAt).toLocaleDateString()}</span>
+      <div className="flex gap-2">
+        <button className="p-1.5 hover:bg-blue-50 rounded">
+          <Download size={16} className="text-blue-600" />
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
+const FileRow = ({ file }) => (
+  <div className="flex items-center justify-between p-4 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors">
+    <div className="flex items-center gap-3 flex-1 min-w-0">
+      <div className="bg-blue-50 p-2 rounded-lg">
+        <File className="text-blue-600" size={18} />
+      </div>
+      <div className="flex-1 min-w-0">
+        <h4 className="font-medium text-gray-800 truncate">{file.originalName}</h4>
+        <p className="text-sm text-gray-500">{file.extension?.toUpperCase()} • {formatFileSize(file.size)}</p>
+      </div>
+    </div>
+    
+    <div className="text-sm text-gray-500 hidden md:block">
+      {new Date(file.uploadedAt).toLocaleDateString()}
+    </div>
+    
+    <div className="flex items-center gap-2">
+      <button className="p-2 hover:bg-blue-50 rounded-lg transition-colors">
+        <Download size={18} className="text-blue-600" />
+      </button>
+    </div>
+  </div>
+);
+
+// Helper function
+const formatFileSize = (bytes) => {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+};
+
+export default SupportPortal;
